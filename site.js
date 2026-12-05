@@ -60,7 +60,11 @@ document.body.insertAdjacentHTML('beforeend',`<footer><div class="wrap"><span>©
 /* ---------- cards ---------- */
 const cadSvg=`<svg viewBox="0 0 160 100"><g stroke="#251b52" stroke-width=".6">${[0,1,2,3,4,5,6,7].map(i=>`<line x1="0" y1="${i*14}" x2="160" y2="${i*14}"/>`).join('')}</g><g fill="none" stroke="#8f7cff" stroke-width="1.4"><path d="M40 60 L80 40 L120 60 L80 80 Z"/><path d="M40 60 V72 L80 92 L120 72 V60"/><path d="M80 80 V92"/><path d="M70 45 V15 L80 10 L90 15 V45"/><path d="M90 15 L100 20 V50"/></g></svg>`;
 const vidSvg=`<svg viewBox="0 0 160 100"><rect width="160" height="100" fill="#100c2a"/><circle cx="80" cy="50" r="20" fill="#8f7cff"/><path d="M74 40 L92 50 L74 60 Z" fill="#000"/></svg>`;
-const ytEmbed=u=>{const id=ytId(u);if(!id)return '';return `<div class="yt${/\/shorts\//.test(u)?' short':''}"><iframe src="https://www.youtube-nocookie.com/embed/${id}" title="YouTube video" loading="lazy" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe></div>`};
+/* keeps ?start= / ?t= (16, 16s, 1m16s) and ?end= from the pasted link, so a clip can play just one section */
+const ytSecs=v=>{if(v==null||v==='')return null;v=String(v).trim();if(/^\d+$/.test(v))return +v;const m=v.match(/^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/);return m&&m[0]?(+(m[1]||0))*3600+(+(m[2]||0))*60+(+(m[3]||0)):null};
+const ytRange=u=>{let q;try{q=new URL(String(u)).searchParams}catch(_){return {st:0,en:0}}const st=ytSecs(q.get('start')??q.get('t'))||0;let en=ytSecs(q.get('end'))||0;if(en&&en<=st)en=0;return {st,en}};
+const ytParams=u=>{const {st,en}=ytRange(u);const p=new URLSearchParams();if(st)p.set('start',st);if(en){p.set('end',en);p.set('enablejsapi','1');p.set('origin',location.origin)}p.set('rel','0');return '?'+p.toString()};
+const ytEmbed=u=>{const id=ytId(u);if(!id)return '';const {st,en}=ytRange(u);return `<div class="yt${/\/shorts\//.test(u)?' short':''}"><iframe${en?` data-yt-id="${id}" data-yt-start="${st}" data-yt-end="${en}"`:''} src="https://www.youtube-nocookie.com/embed/${id}${esc(ytParams(u))}" title="YouTube video" loading="lazy" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe></div>`};
 const mediaThumb=it=>{if(it.img)return media(it.img,it.imgType,it.title);const id=ytId(it.url);if(id)return `<img src="https://i.ytimg.com/vi/${id}/hqdefault.jpg" alt="${esc(it.title)}" loading="lazy">`;return it.type==='Video'?vidSvg:cadSvg};
 const noteMedia=n=>{const m=(n.media||[]).filter(x=>x&&x.src).slice(0,4);if(!m.length)return '';
  return `<div class="mgrid n${m.length}">${m.map(x=>isVid(x.type)?`<video src="${esc(blob(x.src))}" muted loop playsinline preload="metadata" data-auto></video>`:`<img src="${esc(blob(x.src))}" alt="" loading="lazy" data-act="zoom">`).join('')}</div>`};
@@ -168,7 +172,7 @@ function renderNotes(){
  el.innerHTML=list.slice(0,shown).map(([n,i])=>`<article class="card note" id="note-${esc(n.id)}" data-nid="${esc(n.id)}" data-k="notes" data-i="${i}">${toolsFor('notes')}${CARD.notes(n)}</article>`).join('')
   ||`<div class="card empty">${q?`Nothing in the feed matches “${esc(q)}”.`:editing?'No notes yet — click “+ New note” to post the first one.':'New posts are coming soon.'}</div>`;
  $('more').hidden=list.length<=shown;
- watchVideos();watchViews();loadStats(list.slice(0,shown).map(([n])=>n.id));
+ watchVideos();watchClips();watchViews();loadStats(list.slice(0,shown).map(([n])=>n.id));
 }
 function renderSide(){
  const el=$('side');if(!el)return;
@@ -177,6 +181,34 @@ function renderSide(){
  +(g?`<div class="card"><h3>Latest build guide</h3><a class="big" href="guides.html#guide-${slug(g.title)}">${esc(g.title)}</a><p>${esc(g.author)} · ${esc(g.date)}</p><a class="btn sm hl" href="guides.html${owner?'#edit':''}">All build guides</a></div>`:'')
  +(ev?`<div class="card"><h3>Recent outreach</h3><a class="big" href="outreach.html${owner?'#edit':''}">${esc(ev.title)}</a><p>${esc(ev.date)}</p></div>`:'')
  +`<div class="card"><h3>See the robot</h3><p>CAD models, test clips and match videos.</p><a class="btn sm hl" href="design.html${owner?'#edit':''}">Design &amp; CAD</a></div>`;
+}
+/* YouTube forgets start/end when a viewer presses replay, so clips get a small controller:
+   it keeps playback inside the range and resets to the clip when it ends */
+let ytReady=null;
+const ytApi=()=>ytReady||(ytReady=new Promise(res=>{
+ if(window.YT&&window.YT.Player)return res(window.YT);
+ const prev=window.onYouTubeIframeAPIReady;window.onYouTubeIframeAPIReady=()=>{if(prev)prev();res(window.YT)};
+ const sc=document.createElement('script');sc.src='https://www.youtube.com/iframe_api';sc.async=true;document.head.appendChild(sc);
+}));
+function watchClips(){
+ const els=[...document.querySelectorAll('iframe[data-yt-end]:not([data-bound])')];if(!els.length)return;
+ els.forEach(f=>f.dataset.bound='1');
+ ytApi().then(YT=>els.forEach(f=>{
+  const id=f.dataset.ytId,st=+f.dataset.ytStart||0,en=+f.dataset.ytEnd;let timer=null,p=null;
+  const stop=()=>{clearInterval(timer);timer=null};
+  const reset=()=>{stop();try{p.cueVideoById({videoId:id,startSeconds:st,endSeconds:en})}catch(_){}};
+  p=new YT.Player(f,{host:'https://www.youtube-nocookie.com',events:{onStateChange:e=>{
+   const S=YT.PlayerState;
+   if(e.data===S.ENDED)reset();
+   else if(e.data===S.PLAYING){stop();timer=setInterval(()=>{
+    if(!document.contains(f)){stop();return}
+    const t=p.getCurrentTime();
+    if(t<st-0.5)p.seekTo(st,true);
+    else if(t>=en){p.pauseVideo();reset()}
+   },250)}
+   else if(e.data!==S.BUFFERING)stop();
+  }}});
+ }));
 }
 let io=null;
 function watchVideos(){
